@@ -485,6 +485,11 @@ local FarmSettings = {
     HelpPlayerDropPos = Vector3.new(-158.1494140625, 3.5075316429138184, -3.5109524726867676),
     StandbyPos = nil,
     TargetZone = "Zone9",
+    SelectedZones = { ["Zone9"] = true },
+    ZoneOrder = { "Zone9" },
+    CurrentZoneIndex = 1,
+    EggsBrokenInZone = 0,
+    MaxEggsPerZone = 5,
     MinPetValue = 1000000000, -- 1b (default 1B)
     MinPetValueText = "1b",
     SafezonePos = Vector3.new(-59.57317352294922, 3.5075316429138184, 1.8885307312011719),
@@ -522,8 +527,6 @@ local TitanicSettings = {
         [20] = true,
     },
     SelectedZone = "Semua Zona (All)",
-    MinIncome = 0,
-    MinIncomeText = "",
     AutoReturn = true,
     Status = "Idle",
     SecuredCount = 0,
@@ -578,6 +581,10 @@ local HideAutoSwingUIEnabled = true
 local sellMaxIncomeLimit, sellMaxIncomeText = 0, "Bebas"
 local sellMaxWeightLimit, sellMaxWeightText = 0, "Bebas"
 local protectMutations, protectVariants = true, true
+local autoFuseFarmMissing = false
+local autoFuseEnabled = false
+local IsFusePetMissing = nil
+local fuseProtectAutoSell = true
 local fpsBoostActive = false
 local webhookUrl, webhookEnabled = "", false
 
@@ -595,6 +602,7 @@ local EmptySatchelAtSafezone, DropCarriedPetAtHelpPos = nil, nil
 local ExecuteStealPrompt, GetStealPrompt, GetAllLiveEggs = nil, nil, nil
 local SendPetStealWebhook = nil
 local ReadPetIncomeFromModel = nil
+local ParseIncome, ParseUserInputValue = nil, nil
 local FormatNumber = nil
 local FormatShortNumber = nil
 local EquipPickaxe = nil
@@ -609,6 +617,99 @@ local FindZoneGuardPart, RushTowardsGuardStep = nil, nil
 local UpdateIndexStatus = nil
 local IsPetUnlockedInIndex = nil
 local EggHitRequest = ReplicatedStorage:FindFirstChild("EggHitRequest") or (ReplicatedStorage:FindFirstChild("Remote") and ReplicatedStorage.Remote:FindFirstChild("EggHitRequest"))
+
+-- ==============================================================================
+-- [IN-GAME NATIVE AUTO SWING & FAST SWING HELPERS]
+-- Integrasi modul resmi AutoSwingController & Player Attribute FastSwingOwned
+-- ==============================================================================
+local AutoSwingController = nil
+
+local function GetAutoSwingController()
+    if AutoSwingController then return AutoSwingController end
+    pcall(function()
+        local pScripts = player:FindFirstChild("PlayerScripts")
+        local client = pScripts and pScripts:FindFirstChild("Client")
+        local controllers = client and client:FindFirstChild("Controllers")
+        if controllers then
+            local asc = controllers:FindFirstChild("AutoSwingController")
+            if asc then AutoSwingController = require(asc) end
+        end
+    end)
+    return AutoSwingController
+end
+
+local function IsInGameAutoSwingActive()
+    local asc = GetAutoSwingController()
+    if asc and asc.IsOn then
+        local ok, res = pcall(function() return asc.IsOn() end)
+        if ok and typeof(res) == "boolean" then
+            return res
+        end
+    end
+    local pGui = player:FindFirstChild("PlayerGui")
+    local mainGui = pGui and pGui:FindFirstChild("MainGUI")
+    local asGui = mainGui and mainGui:FindFirstChild("AutoSwing")
+    if asGui then
+        local label = asGui:FindFirstChildWhichIsA("TextLabel", true) or asGui:FindFirstChildWhichIsA("TextButton", true)
+        if label and tostring(label.Text):upper():find("ON") then
+            return true
+        end
+    end
+    return false
+end
+
+local function EnsureInGameAutoSwing(targetState)
+    local asc = GetAutoSwingController()
+    if asc and asc.SetOn then
+        pcall(function()
+            asc.SetOn(targetState == true)
+        end)
+    end
+
+    -- Fallback GUI jika controller belum ter-load
+    local pGui = player:FindFirstChild("PlayerGui")
+    local mainGui = pGui and pGui:FindFirstChild("MainGUI")
+    local asGui = mainGui and mainGui:FindFirstChild("AutoSwing")
+    if asGui then
+        local btn = asGui:IsA("GuiButton") and asGui or asGui:FindFirstChildWhichIsA("GuiButton", true)
+        if btn then
+            local isCurrentlyOn = IsInGameAutoSwingActive()
+            if (targetState and not isCurrentlyOn) or (not targetState and isCurrentlyOn) then
+                pcall(function()
+                    if firesignal then
+                        firesignal(btn.Activated)
+                        firesignal(btn.MouseButton1Click)
+                    elseif VirtualUser then
+                        local absPos = btn.AbsolutePosition + (btn.AbsoluteSize / 2)
+                        VirtualUser:Button1Down(Vector2.new(absPos.X, absPos.Y + 36))
+                        task.wait(0.04)
+                        VirtualUser:Button1Up(Vector2.new(absPos.X, absPos.Y + 36))
+                    end
+                end)
+            end
+        end
+    end
+end
+
+local function EnforceFastSwing(targetState)
+    pcall(function()
+        player:SetAttribute("FastSwingOwned", targetState == true)
+    end)
+end
+
+local function StopFarmBreakActions()
+    EnsureInGameAutoSwing(false)
+    EnforceFastSwing(false)
+    pcall(function()
+        local char = player.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hum then
+            if hrp then hum:MoveTo(hrp.Position) end
+            hum:UnequipTools()
+        end
+    end)
+end
 
 -- ==============================================================================
 -- [SISTEM PRIORITAS FITUR TERPUSAT / MASTER FEATURE ARBITER]
@@ -696,6 +797,9 @@ SaveConfigToFile = function(configName)
             Enabled = FarmSettings and FarmSettings.Enabled or false,
             Mode = FarmSettings and FarmSettings.Mode or "Farm Mode",
             TargetZone = FarmSettings and FarmSettings.TargetZone or "Zone9",
+            SelectedZones = FarmSettings and FarmSettings.SelectedZones or {},
+            ZoneOrder = FarmSettings and FarmSettings.ZoneOrder or {},
+            MaxEggsPerZone = FarmSettings and FarmSettings.MaxEggsPerZone or 5,
             MinPetValue = FarmSettings and FarmSettings.MinPetValue or 1000000000,
             MinPetValueText = FarmSettings and FarmSettings.MinPetValueText or "1b",
             HelpPlayer = FarmSettings and FarmSettings.HelpPlayer or false,
@@ -703,8 +807,6 @@ SaveConfigToFile = function(configName)
         Titanic = {
             Enabled = TitanicSettings and TitanicSettings.Enabled or false,
             SelectedZone = TitanicSettings and TitanicSettings.SelectedZone or "Semua Zona (All)",
-            MinIncome = TitanicSettings and TitanicSettings.MinIncome or 0,
-            MinIncomeText = TitanicSettings and TitanicSettings.MinIncomeText or "",
             AutoReturn = TitanicSettings and TitanicSettings.AutoReturn or true,
             AllowedZones = TitanicSettings and TitanicSettings.AllowedZones or {},
         },
@@ -828,14 +930,15 @@ LoadConfigFromFile = function(configName)
         if data.Farm.MinPetValue ~= nil then FarmSettings.MinPetValue = data.Farm.MinPetValue end
         if data.Farm.MinPetValueText ~= nil then FarmSettings.MinPetValueText = data.Farm.MinPetValueText end
         if data.Farm.HelpPlayer ~= nil then FarmSettings.HelpPlayer = data.Farm.HelpPlayer end
+        if data.Farm.SelectedZones ~= nil and type(data.Farm.SelectedZones) == "table" then FarmSettings.SelectedZones = data.Farm.SelectedZones end
+        if data.Farm.ZoneOrder ~= nil and type(data.Farm.ZoneOrder) == "table" then FarmSettings.ZoneOrder = data.Farm.ZoneOrder end
+        if data.Farm.MaxEggsPerZone ~= nil then FarmSettings.MaxEggsPerZone = data.Farm.MaxEggsPerZone end
     end
 
     -- 2. Restore Titanic
     if data.Titanic and TitanicSettings then
         if data.Titanic.Enabled ~= nil then TitanicSettings.Enabled = data.Titanic.Enabled end
         if data.Titanic.SelectedZone ~= nil then TitanicSettings.SelectedZone = data.Titanic.SelectedZone end
-        if data.Titanic.MinIncome ~= nil then TitanicSettings.MinIncome = data.Titanic.MinIncome end
-        if data.Titanic.MinIncomeText ~= nil then TitanicSettings.MinIncomeText = data.Titanic.MinIncomeText end
         if data.Titanic.AutoReturn ~= nil then TitanicSettings.AutoReturn = data.Titanic.AutoReturn end
         if data.Titanic.AllowedZones ~= nil and type(data.Titanic.AllowedZones) == "table" then
             TitanicSettings.AllowedZones = data.Titanic.AllowedZones
@@ -3823,7 +3926,7 @@ do
 
     -- Helper Validasi Teks Pet (Ketat: Format Suffix Terikat Angka, Abaikan Huruf Nama Pet)
     -- Helper Parser Income ($/s, 1B/s, 500M/s, $100K/s, dll.)
-    local function ParseIncome(str)
+    ParseIncome = function(str)
         if not str then return 0 end
         local s = tostring(str):lower():gsub("<[^>]->", ""):gsub(",", "")
         
@@ -3859,7 +3962,7 @@ do
     end
 
     -- Parser Khusus Input Pengguna di UI (Dukungan Penuh Format Indo & Global: 100jt, 100m, 500m/s, 1b, 100miliar, 500k, 50rb, dll.)
-    local function ParseUserInputValue(str)
+    ParseUserInputValue = function(str)
         if not str or str == "" then return 0 end
         local s = tostring(str):lower():gsub("<[^>]->", ""):gsub("%$", ""):gsub("/s", ""):gsub("/sec", ""):gsub(",", ""):gsub(" ", "")
         local numStr = s:match("([%d%.]+)")
@@ -5035,21 +5138,23 @@ do
             eggPos = eggPart.Position
             baitModel = eggModel
 
-            -- 2. Insta TP langsung tepat di depan telur umpan Zone 1
-            TeleportTo(eggPos + Vector3.new(0, 1.2, 4.0), eggPos)
+            -- 2. Insta TP langsung tepat di depan telur umpan Zone 1 (jarak 3.0 studs untuk jangkauan AutoSwing)
+            TeleportTo(eggPos + Vector3.new(0, 1.2, 3.0), eggPos)
             task.wait(0.2)
             if (hrp.Position - eggPos).Magnitude > 30 then
-                TeleportTo(eggPos + Vector3.new(0, 1.2, 4.0), eggPos)
+                TeleportTo(eggPos + Vector3.new(0, 1.2, 3.0), eggPos)
                 task.wait(0.3)
                 if (hrp.Position - eggPos).Magnitude > 30 then
                     ReportInfiltrateStatus("Infiltrasi: Gagal teleport ke Zone 1, ulangi...")
                     return false
                 end
             end
-            ReportInfiltrateStatus("Infiltrasi: Memecahkan telur umpan di Zone 1...")
+            ReportInfiltrateStatus("Infiltrasi: Memecahkan telur umpan di Zone 1 via Native AutoSwing...")
 
-            -- Pukul telur hingga pecah
+            -- Pukul telur via Native AutoSwing + FastSwing (tanpa remote hit manual)
             local activeTool = EquipPickaxe()
+            EnforceFastSwing(true)
+            EnsureInGameAutoSwing(true)
             local lastDamageTime = tick()
             local eggActuallyBroken = false
 
@@ -5066,20 +5171,20 @@ do
 
                 if (tick() - lastDamageTime) > 10 then break end
 
+                if hp and hp < (eggPart:GetAttribute("Health") or math.huge) then
+                    lastDamageTime = tick()
+                end
+
                 if not activeTool or activeTool.Parent ~= char then
                     activeTool = EquipPickaxe()
                 end
-                if activeTool then
-                    pcall(function() activeTool:Activate() end)
+                if not IsInGameAutoSwingActive() then
+                    EnsureInGameAutoSwing(true)
                 end
 
-                local req = EggHitRequest or ReplicatedStorage:FindFirstChild("EggHitRequest") or (ReplicatedStorage:FindFirstChild("Remote") and ReplicatedStorage.Remote:FindFirstChild("EggHitRequest"))
-                if req then
-                    pcall(function() req:FireServer(eggPart) end)
-                end
-
-                task.wait(GetSafeHitCooldown())
+                task.wait(0.2)
             end
+            EnsureInGameAutoSwing(false)
 
             if not eggActuallyBroken then
                 ReportInfiltrateStatus("Infiltrasi: Telur umpan gagal pecah, ulangi...")
@@ -5238,7 +5343,7 @@ do
         -- Jika ada pet sultan terdeteksi, arwah langsung dibelokkan ke pet sultan (tembus barrier via Guard Desync)
         local targetMinVal = tonumber(FarmSettings.MinPetValue) or 1000000000
         local sultanPet = FindGlobalHighValuePet and FindGlobalHighValuePet()
-        if sultanPet and sultanPet.Model and sultanPet.Position and (tonumber(sultanPet.Value) or 0) >= targetMinVal then
+        if sultanPet and sultanPet.Model and sultanPet.Position and (sultanPet.IsFuseTarget or (tonumber(sultanPet.Value) or 0) >= targetMinVal) then
             local sVal = sultanPet.Value or 0
             local sRaw = sultanPet.RawText or FormatNumber(sVal)
             local sName = sultanPet.AnimalName or "Pet Sultan"
@@ -5441,8 +5546,13 @@ do
         local petModel = petInfo.Model
         local petZone = tostring(petInfo.Zone or "Map")
 
-        UpdateFarmStatus(string.format("Ã°Å¸Å½Â¯ SNIPE [%s] %s (%s) di %s! Mengambil...", rarity, petName, rawTxt, petZone))
-        notify("High Value Pet!", string.format("[%s] %s (%s) di %s!", rarity, petName, rawTxt, petZone))
+        if petInfo.IsFuseTarget then
+            UpdateFarmStatus(string.format("🧬 SNIPE PET FUSE: [%s] %s di %s! Mengambil...", rarity, petName, petZone))
+            notify("Fuse Pet!", string.format("[%s] %s diambil untuk Fuse Machine!", rarity, petName))
+        else
+            UpdateFarmStatus(string.format("🎯 SNIPE [%s] %s (%s) di %s! Mengambil...", rarity, petName, rawTxt, petZone))
+            notify("High Value Pet!", string.format("[%s] %s (%s) di %s!", rarity, petName, rawTxt, petZone))
+        end
 
         local char = player.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -5694,10 +5804,12 @@ do
                     local eggPart = nearestEgg.Part
                     local eggPos = eggPart.Position
 
-                    -- 2. Teleport ke telur Zone 1 & pecahkan
-                    TeleportTo(eggPos + Vector3.new(0, 1.2, 4.0), eggPos)
+                    -- 2. Teleport ke telur Zone 1 & pecahkan via Native AutoSwing
+                    TeleportTo(eggPos + Vector3.new(0, 1.2, 3.0), eggPos)
                     task.wait(0.2)
                     local activeTool = EquipPickaxe and EquipPickaxe()
+                    EnforceFastSwing(true)
+                    EnsureInGameAutoSwing(true)
                     local lastDamageTime = tick()
                     local eggActuallyBroken = false
 
@@ -5714,20 +5826,20 @@ do
 
                         if (tick() - lastDamageTime) > 10 then break end
 
+                        if hp and hp < (eggPart:GetAttribute("Health") or math.huge) then
+                            lastDamageTime = tick()
+                        end
+
                         if not activeTool or activeTool.Parent ~= char then
                             if EquipPickaxe then activeTool = EquipPickaxe() end
                         end
-                        if activeTool then
-                            pcall(function() activeTool:Activate() end)
+                        if not IsInGameAutoSwingActive() then
+                            EnsureInGameAutoSwing(true)
                         end
 
-                        local req = EggHitRequest or ReplicatedStorage:FindFirstChild("EggHitRequest") or (ReplicatedStorage:FindFirstChild("Remote") and ReplicatedStorage.Remote:FindFirstChild("EggHitRequest"))
-                        if req then
-                            pcall(function() req:FireServer(eggPart) end)
-                        end
-
-                        task.wait(GetSafeHitCooldown and GetSafeHitCooldown() or 0.15)
+                        task.wait(0.2)
                     end
+                    EnsureInGameAutoSwing(false)
 
                     -- 3. Tunggu pet umpan menetas
                     if eggActuallyBroken then
@@ -6876,25 +6988,40 @@ do
                 local incomeVal, incomeRaw = ReadPetIncomeFromModel(model)
 
                 local isTitanicPet = (model:GetAttribute("Rarity") == "Titanic" or model:GetAttribute("Rarity") == "TITANIC" or tostring(model.Name):lower():find("titanic") ~= nil)
-                local passesTarget = false
-                if isTitanicPet and TitanicSettings and TitanicSettings.Enabled then
-                    local targetTitanicMin = tonumber(TitanicSettings.MinIncome) or 0
-                    if targetTitanicMin <= 0 or incomeVal >= targetTitanicMin then
-                        passesTarget = true
-                    else
-                        FarmSettings.IgnoredEggs[model] = true
+                local petNameAttr = tostring(model:GetAttribute("AnimalName") or model.Name)
+                local isFusePet = (petNameAttr == "Lindworm" or petNameAttr == "THUNDERBIRD" or petNameAttr == "CrystalRaptor")
+                local isFuseTarget = false
+                if (autoFuseEnabled or autoFuseFarmMissing) and isFusePet then
+                    if IsFusePetMissing and IsFusePetMissing(petNameAttr) then
+                        isFuseTarget = true
+                    elseif autoFuseEnabled then
+                        isFuseTarget = true
                     end
-                elseif incomeVal >= targetMin then
+                end
+
+                local passesTarget = false
+                if isFuseTarget or incomeVal >= targetMin then
                     passesTarget = true
                 else
-                    -- JIKA NILAI PET DI BAWAH TARGET MINIMUM (misal Hydra 722.9M < 1B):
+                    -- JIKA NILAI PET DI BAWAH TARGET MINIMUM:
                     -- Tandai langsung ignore agar tidak pernah disambar dan bot fokus break telur!
-                    if incomeVal > 0 then
+                    if not isFuseTarget and incomeVal > 0 then
                         FarmSettings.IgnoredEggs[model] = true
                     end
                 end
 
-                if passesTarget and incomeVal > highestVal then
+                local isCandidateBetter = false
+                if not bestPet then
+                    isCandidateBetter = true
+                elseif isFuseTarget and not bestPet.IsFuseTarget then
+                    isCandidateBetter = true
+                elseif not isFuseTarget and bestPet.IsFuseTarget then
+                    isCandidateBetter = false
+                elseif incomeVal > highestVal then
+                    isCandidateBetter = true
+                end
+
+                if passesTarget and isCandidateBetter then
                     local pPos = model.PrimaryPart and model.PrimaryPart.Position 
                         or (model:FindFirstChild("HumanoidRootPart") and model.HumanoidRootPart.Position)
                         or (model:FindFirstChildWhichIsA("BasePart") and model:FindFirstChildWhichIsA("BasePart").Position)
@@ -6933,8 +7060,9 @@ do
                                 Value = incomeVal,
                                 RawText = (incomeRaw ~= "" and incomeRaw) or FormatNumber(incomeVal),
                                 Rarity = model:GetAttribute("Rarity") or "Common",
-                                AnimalName = model:GetAttribute("AnimalName") or model.Name,
-                                Zone = detectedZone or model:GetAttribute("ZoneId") or "Unknown"
+                                AnimalName = petNameAttr,
+                                Zone = detectedZone or model:GetAttribute("ZoneId") or "Unknown",
+                                IsFuseTarget = isFuseTarget
                             }
                         end
                     end
@@ -7237,6 +7365,7 @@ do
                 end
             else
                 FarmSettings.NeedsInfiltration = false
+                StopFarmBreakActions()
                 UpdateFarmStatus("Auto Farm / Steal Dimatikan")
                 notify("Auto Farm", "Fitur DIMATIKAN")
             end
@@ -7264,34 +7393,109 @@ do
     expandDropdown(FarmModeDropdown, 300)
 
     local availableZones, zoneDataMap, maxZone = GetDynamicZoneData()
+    local zoneDropdownValues = {}
+    table.insert(zoneDropdownValues, "Semua Zona (All)")
+    for _, z in ipairs(availableZones) do
+        table.insert(zoneDropdownValues, z)
+    end
+
     local defaultZoneValue = availableZones[1] or "Zone9"
     FarmSettings.TargetZone = defaultZoneValue
+    FarmSettings.ZoneOrder = { defaultZoneValue }
+    FarmSettings.SelectedZones = { [defaultZoneValue] = true }
+    FarmSettings.CurrentZoneIndex = 1
+    FarmSettings.EggsBrokenInZone = 0
+    FarmSettings.MaxEggsPerZone = 5
+
+    local function ApplyMultiZoneSelection(selected)
+        local isAll = false
+        local chosenMap = {}
+        if type(selected) == "table" then
+            for k, v in pairs(selected) do
+                local name = type(v) == "string" and v or (type(k) == "string" and v == true and k or nil)
+                if name then
+                    if name == "Semua Zona (All)" or name == "All" then
+                        isAll = true
+                    else
+                        chosenMap[name] = true
+                    end
+                end
+            end
+        elseif type(selected) == "string" then
+            if selected == "Semua Zona (All)" or selected == "All" then
+                isAll = true
+            else
+                chosenMap[selected] = true
+            end
+        end
+
+        local newOrder = {}
+        if isAll then
+            for _, z in ipairs(availableZones) do
+                table.insert(newOrder, z)
+            end
+        else
+            for _, z in ipairs(availableZones) do
+                if chosenMap[z] then
+                    table.insert(newOrder, z)
+                end
+            end
+        end
+
+        if #newOrder == 0 then
+            table.insert(newOrder, availableZones[1] or "Zone9")
+        end
+
+        FarmSettings.SelectedZones = isAll and { ["All"] = true } or chosenMap
+        FarmSettings.ZoneOrder = newOrder
+        FarmSettings.CurrentZoneIndex = 1
+        FarmSettings.EggsBrokenInZone = 0
+        FarmSettings.TargetZone = newOrder[1]
+        FarmSettings.IgnoredEggs = {}
+        if globalActiveMovement then globalActiveMovement.Cancelled = true end
+
+        local isSteal = (FarmSettings.Mode == "Steal Mode") or (FarmSettings.Mode and FarmSettings.Mode:find("Idle") ~= nil)
+        if isSteal then
+            FarmSettings.NeedsInfiltration = false
+            UpdateFarmStatus("Steal Mode aktif (Target Zone Filter diabaikan, memantau global map)")
+            notify("Steal Mode", "Target Zone Filter diabaikan di Steal Mode (Scanning Global Map)")
+        else
+            if FarmSettings.Enabled then
+                FarmSettings.NeedsInfiltration = true
+            end
+            local zoneLabel = isAll and "Semua Zona (All)" or (#newOrder > 1 and string.format("%d Zona Terpilih (Mulai dari %s)", #newOrder, tostring(newOrder[1])) or tostring(newOrder[1]))
+            UpdateFarmStatus(string.format("Multi-Zone Target: %s | Rotasi tiap %d telur", zoneLabel, FarmSettings.MaxEggsPerZone or 5))
+            notify("Multi-Zone Target", string.format("Rotasi %d zona aktif! Pindah tiap %d telur.", #newOrder, FarmSettings.MaxEggsPerZone or 5))
+        end
+    end
 
     local ZoneDropdown = FarmMainSec:Dropdown({
         Title = "Target Zone Filter",
-        Values = availableZones,
-        Value = "",
+        Values = zoneDropdownValues,
+        Value = { defaultZoneValue },
+        Multi = true,
         Callback = function(val)
-            FarmSettings.TargetZone = val
-            FarmSettings.IgnoredEggs = {} -- Reset cache ignore saat zona berganti
-            local isSteal = (FarmSettings.Mode == "Steal Mode") or (FarmSettings.Mode and FarmSettings.Mode:find("Idle") ~= nil)
-            if isSteal then
-                FarmSettings.NeedsInfiltration = false
-                UpdateFarmStatus("Steal Mode aktif (Target Zone Filter diabaikan, memantau global map)")
-                notify("Steal Mode", "Target Zone Filter diabaikan di Steal Mode (Scanning Global Map)")
-            else
-                if FarmSettings.Enabled then
-                    FarmSettings.NeedsInfiltration = true
-                    if globalActiveMovement then
-                        globalActiveMovement.Cancelled = true
-                    end
-                end
-                UpdateFarmStatus("Zona diganti ke " .. tostring(val))
-                notify("Target Zone", "Zona aktif: " .. tostring(val))
-            end
+            ApplyMultiZoneSelection(val)
         end
     })
     expandDropdown(ZoneDropdown, 300)
+
+    FarmMainSec:Input({
+        Title = "Kuota Telur Per Zona (Rotasi)",
+        Value = "5",
+        Placeholder = "Default: 5",
+        Callback = function(val)
+            local clean = tostring(val or ""):gsub("[^%d]", "")
+            local parsed = tonumber(clean)
+            if parsed and parsed > 0 then
+                FarmSettings.MaxEggsPerZone = parsed
+                notify("Kuota Rotasi", "Kuota rotasi diubah ke: " .. tostring(parsed) .. " telur")
+                printLog("Farm", "MaxEggsPerZone diatur ke: " .. tostring(parsed))
+            else
+                FarmSettings.MaxEggsPerZone = 5
+            end
+        end
+    })
 
     FarmMainSec:Input({
         Title = "Minimum Pet Value To Steal",
@@ -7677,7 +7881,11 @@ do
                         -- 2. SCAN PET SULTAN DI SELURUH MAP (YANG SUDAH SPAWN)
                         local globalPet = FindGlobalHighValuePet()
                         if globalPet then
-                            UpdateFarmStatus(string.format("Ã°Å¸Å½Â¯ Pet sultan terdeteksi (%s)! Menyambar...", globalPet.RawText or ""))
+                            if globalPet.IsFuseTarget then
+                                UpdateFarmStatus(string.format("🧬 Pet Fuse (%s) tergeletak di %s! Menyambar...", globalPet.AnimalName or "Fuse Pet", globalPet.Zone or "Map"))
+                            else
+                                UpdateFarmStatus(string.format("🎯 Pet sultan terdeteksi (%s)! Menyambar...", globalPet.RawText or ""))
+                            end
                             SecureHighValuePet(globalPet)
                             task.wait(0.2)
                             return
@@ -7730,7 +7938,7 @@ do
                     end
                     local globalPet = FindGlobalHighValuePet()
                     local targetMinVal = tonumber(FarmSettings.MinPetValue) or 1000000000
-                    if globalPet and (tonumber(globalPet.Value) or 0) >= targetMinVal then
+                    if globalPet and (globalPet.IsFuseTarget or (tonumber(globalPet.Value) or 0) >= targetMinVal) then
                         FarmSettings.LastEggPos = nil
                         SecureHighValuePet(globalPet)
                         task.wait(0.15)
@@ -7749,14 +7957,26 @@ do
 
                     -- JIKA TIDAK ADA TELUR: Tetap standby di zona target (TIDAK KE SAFEZONE)
                     if not targetEggData then
-                        local zPos = GetZonePosition(FarmSettings.TargetZone)
-                        if zPos and (hrp.Position - zPos).Magnitude > 80 then
-                            TeleportTo(zPos + Vector3.new(0, 3, 0))
+                        if FarmSettings.ZoneOrder and #FarmSettings.ZoneOrder > 1 then
+                            -- Multi-Zone: Telur di zona saat ini habis -> Langsung rotasi ke zona berikutnya!
+                            FarmSettings.EggsBrokenInZone = 0
+                            FarmSettings.CurrentZoneIndex = (FarmSettings.CurrentZoneIndex % #FarmSettings.ZoneOrder) + 1
+                            FarmSettings.TargetZone = FarmSettings.ZoneOrder[FarmSettings.CurrentZoneIndex]
+                            FarmSettings.NeedsInfiltration = true
+                            if globalActiveMovement then globalActiveMovement.Cancelled = true end
+                            UpdateFarmStatus("Telur di zona ini habis! Rotasi ke " .. tostring(FarmSettings.TargetZone) .. "...")
+                            task.wait(0.4)
+                            return
+                        else
+                            local zPos = GetZonePosition(FarmSettings.TargetZone)
+                            if zPos and (hrp.Position - zPos).Magnitude > 80 then
+                                TeleportTo(zPos + Vector3.new(0, 3, 0))
+                                task.wait(0.5)
+                            end
+                            UpdateFarmStatus("Standby di " .. FarmSettings.TargetZone .. " (Menunggu telur respawn)...")
                             task.wait(0.5)
+                            return
                         end
-                        UpdateFarmStatus("Standby di " .. FarmSettings.TargetZone .. " (Menunggu telur respawn)...")
-                        task.wait(0.5)
-                        return
                     end
 
                     local eggPart = targetEggData.Part
@@ -7764,10 +7984,10 @@ do
                     local eggPos = eggPart.Position
                     FarmSettings.LastEggPos = eggPos
 
-                    -- Menuju telur dengan jalan kaki (SafeWalkTo + Linear Velocity Assist)
+                    -- Menuju telur dengan jalan kaki (jarak berdiri ideal: 2.8 - 3.4 studs sesuai AutoSwingConfig)
                     UpdateFarmStatus("Berjalan menuju telur: " .. tostring(eggModel.Name) .. "...")
                     local eggSize = (eggPart:IsA("BasePart") and eggPart.Size) or Vector3.new(4, 4, 4)
-                    local distOffset = math.clamp(math.max(eggSize.X, eggSize.Z) * 0.8 + 2.5, 4.5, 6.5)
+                    local distOffset = math.clamp(math.max(eggSize.X, eggSize.Z) * 0.4 + 1.2, 2.8, 3.4)
 
                     local offsetDir = (hrp.Position - eggPos)
                     local flatDir = Vector3.new(offsetDir.X, 0, offsetDir.Z)
@@ -7780,7 +8000,7 @@ do
                     standPos = Vector3.new(standPos.X, hrp.Position.Y, standPos.Z)
 
                     if SafeWalkTo then
-                        SafeWalkTo(standPos, 2.5, {
+                        SafeWalkTo(standPos, 2.0, {
                             lookAtTarget = true,
                             hardBrake = true,
                             maxTimeout = 25,
@@ -7797,13 +8017,18 @@ do
                                 if not CanRunFarm() then
                                     return true
                                 end
-                                return false
+                                return not FarmSettings.Enabled
                             end
                         })
                     else
                         TeleportTo(standPos, eggPos)
                     end
                     task.wait(0.1)
+
+                    if not FarmSettings.Enabled then
+                        StopFarmBreakActions()
+                        return
+                    end
 
                     -- Jika saat jalan ada telur sultan lawan retak / pet sultan muncul, batalkan pukul dan langsung amankan!
                     local earlyPreEgg = FindGlobalPreHatchingSultanEgg and FindGlobalPreHatchingSultanEgg()
@@ -7814,7 +8039,7 @@ do
                         return
                     end
                     local earlyPet = FindGlobalHighValuePet and FindGlobalHighValuePet()
-                    if earlyPet and (tonumber(earlyPet.Value) or 0) >= targetMinVal then
+                    if earlyPet and (earlyPet.IsFuseTarget or (tonumber(earlyPet.Value) or 0) >= targetMinVal) then
                         FarmSettings.LastEggPos = nil
                         SecureHighValuePet(earlyPet)
                         task.wait(0.15)
@@ -7822,7 +8047,7 @@ do
                     end
 
                     -- =========================================================================
-                    -- STEP 3: BREAK TELUR HINGGA PECAH (SINKRON DENGAN COOLDOWN RESMI GAME)
+                    -- STEP 3: BREAK TELUR VIA NATIVE AUTO SWING & FAST SWING (0% SPAM REMOTE)
                     -- =========================================================================
                     local currentFarmingZone = FarmSettings.TargetZone
                     local eggTypeName = tostring(eggPart:GetAttribute("EggType") or eggModel.Name)
@@ -7831,7 +8056,16 @@ do
                     local lastSnipeCheckTime = tick()
                     local eggActuallyBroken = false
 
+                    -- Orientasikan karakter menghadap telur sekali saat tiba
+                    pcall(function()
+                        hrp.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(eggPos.X, hrp.Position.Y, eggPos.Z))
+                        hrp.Velocity = Vector3.zero
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                    end)
+
                     local activeTool = EquipPickaxe()
+                    EnforceFastSwing(true)
+                    EnsureInGameAutoSwing(true)
                     local globalSnipeTarget = nil
                     local globalPreHatchTarget = nil
 
@@ -7912,31 +8146,34 @@ do
                             end
                         end
 
-                        -- Ayunan pickaxe internal (0% sentuh mouse fisik)
-                        if not activeTool or activeTool.Parent ~= char then
+                        -- Jaga pickaxe ter-equip & Native AutoSwing aktif (100% pasif, tanpa spam remote)
+                        local curChar = player.Character
+                        if curChar and not curChar:FindFirstChild("Pickaxe") and not curChar:FindFirstChildOfClass("Tool") then
                             activeTool = EquipPickaxe()
                         end
-                        if activeTool then
-                            pcall(function() activeTool:Activate() end)
+                        if not IsInGameAutoSwingActive() then
+                            EnsureInGameAutoSwing(true)
                         end
 
-                        -- Remote Hit sinkron cooldown resmi game
-                        local req = EggHitRequest or ReplicatedStorage:FindFirstChild("EggHitRequest") or (ReplicatedStorage:FindFirstChild("Remote") and ReplicatedStorage.Remote:FindFirstChild("EggHitRequest"))
-                        if req then
-                            pcall(function() req:FireServer(eggPart) end)
-                        end
+                        task.wait(0.2)
+                    end
 
-                        task.wait(GetSafeHitCooldown())
+                    -- JIKA TOGGLE DIMATIKAN SAAT MEMUKUL:
+                    if not FarmSettings.Enabled then
+                        StopFarmBreakActions()
+                        return
                     end
 
                     -- JIKA STEP 3 BERHENTI KARENA ZONA DIGANTI DI UI:
                     if FarmSettings.TargetZone ~= currentFarmingZone or FarmSettings.NeedsInfiltration then
+                        EnsureInGameAutoSwing(false)
                         task.wait(0.1)
                         return -- Langsung mulai siklus baru untuk transisi ke zona baru!
                     end
 
                     -- JIKA STEP 3 BERHENTI KARENA EVENT PRIORITAS LEBIH TINGGI AKTIF (Titanic [P1] / Hell [P2]):
                     if not CanRunFarm() then
+                        EnsureInGameAutoSwing(false)
                         if IsTitanicActive() then
                             UpdateFarmStatus("Interupsi! Memprioritaskan Titanic Egg Event (Prioritas 1)...")
                         elseif IsHellActive() then
@@ -8024,8 +8261,30 @@ do
                         task.wait(0.06)
                     end
 
-                    if not ownPetSecured then
-                        UpdateFarmStatus("Telur hancur! Lanjut ke telur berikutnya...")
+                    -- =========================================================================
+                    -- MULTI-ZONE ROTATION ENGINE (OPSI C: ROTASI TIAP 5 TELUR)
+                    -- =========================================================================
+                    if FarmSettings.ZoneOrder and #FarmSettings.ZoneOrder > 1 then
+                        FarmSettings.EggsBrokenInZone = (FarmSettings.EggsBrokenInZone or 0) + 1
+                        local maxLimit = FarmSettings.MaxEggsPerZone or 5
+                        if FarmSettings.EggsBrokenInZone >= maxLimit then
+                            FarmSettings.EggsBrokenInZone = 0
+                            FarmSettings.CurrentZoneIndex = (FarmSettings.CurrentZoneIndex % #FarmSettings.ZoneOrder) + 1
+                            FarmSettings.TargetZone = FarmSettings.ZoneOrder[FarmSettings.CurrentZoneIndex]
+                            FarmSettings.NeedsInfiltration = true
+                            if globalActiveMovement then globalActiveMovement.Cancelled = true end
+                            FarmSettings.LastEggPos = nil
+                            UpdateFarmStatus(string.format("🎉 Kuota %d telur terpenuhi! Rotasi ke %s...", maxLimit, tostring(FarmSettings.TargetZone)))
+                            notify("Multi-Zone Farm", string.format("Selesai %d telur! Berpindah ke %s.", maxLimit, tostring(FarmSettings.TargetZone)))
+                            task.wait(0.4)
+                            return
+                        else
+                            UpdateFarmStatus(string.format("Telur hancur! [%d/%d] di %s...", FarmSettings.EggsBrokenInZone, maxLimit, tostring(FarmSettings.TargetZone)))
+                        end
+                    else
+                        if not ownPetSecured then
+                            UpdateFarmStatus("Telur hancur! Lanjut ke telur berikutnya...")
+                        end
                     end
                     task.wait(0.05)
                     return
@@ -8383,9 +8642,9 @@ do
             return
         end
 
-        -- Menuju telur dengan jalan kaki (SafeWalkTo) sama seperti Egg Farm
+        -- Menuju telur dengan jalan kaki (jarak berdiri ideal: 2.8 - 3.4 studs sesuai AutoSwingConfig)
         local eggSize = (eggPart:IsA("BasePart") and eggPart.Size) or Vector3.new(4, 4, 4)
-        local distOffset = math.clamp(math.max(eggSize.X, eggSize.Z) * 0.8 + 2.5, 4.5, 6.5)
+        local distOffset = math.clamp(math.max(eggSize.X, eggSize.Z) * 0.4 + 1.2, 2.8, 3.4)
 
         local offsetDir = (hrp.Position - eggPos)
         local flatDir = Vector3.new(offsetDir.X, 0, offsetDir.Z)
@@ -8399,7 +8658,7 @@ do
 
         UpdateIndexStatus("Berlari menuju telur: " .. tostring(eggModel.Name) .. "...")
         if SafeWalkTo then
-            SafeWalkTo(standPos, 2.5, {
+            SafeWalkTo(standPos, 2.0, {
                 lookAtTarget = true,
                 hardBrake = true,
                 maxTimeout = 25,
@@ -8421,16 +8680,34 @@ do
         end
         task.wait(0.1)
 
-        -- E. Pukul Telur Hingga Pecah
+        if not IndexSettings.Enabled then
+            StopFarmBreakActions()
+            return
+        end
+
+        -- E. Pukul Telur Via Native AutoSwing & FastSwing (0% Spam Remote)
         local eggTypeName = tostring(eggPart:GetAttribute("EggType") or eggModel.Name)
         local lastHp = eggPart:GetAttribute("Health") or math.huge
         local lastDamageTime = tick()
         local lastSnipeCheck = tick()
         local eggBroken = false
+
+        -- Orientasikan karakter menghadap telur sekali saat tiba
+        pcall(function()
+            hrp.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(eggPos.X, hrp.Position.Y, eggPos.Z))
+            hrp.Velocity = Vector3.zero
+            hrp.AssemblyLinearVelocity = Vector3.zero
+        end)
+
         local activeTool = EquipPickaxe()
+        EnforceFastSwing(true)
+        EnsureInGameAutoSwing(true)
 
         while IndexSettings.Enabled and isCurrentInstance() and hum.Health > 0 do
-            if IsTitanicActive() or IsHellActive() then break end
+            if IsTitanicActive() or IsHellActive() then
+                EnsureInGameAutoSwing(false)
+                break
+            end
 
             local isBrokenAttr = (eggPart:GetAttribute("Broken") == true)
             local hp = eggPart:GetAttribute("Health")
@@ -8447,6 +8724,7 @@ do
                 lastSnipeCheck = tick()
                 local gPet = FindGlobalMissingIndexPet()
                 if gPet then
+                    EnsureInGameAutoSwing(false)
                     SecureIndexPet(gPet)
                     return
                 end
@@ -8483,13 +8761,20 @@ do
                 end
             end
 
-            if not activeTool or activeTool.Parent ~= char then activeTool = EquipPickaxe() end
-            if activeTool then pcall(function() activeTool:Activate() end) end
+            local curChar = player.Character
+            if curChar and not curChar:FindFirstChild("Pickaxe") and not curChar:FindFirstChildOfClass("Tool") then
+                activeTool = EquipPickaxe()
+            end
+            if not IsInGameAutoSwingActive() then
+                EnsureInGameAutoSwing(true)
+            end
 
-            local req = EggHitRequest or ReplicatedStorage:FindFirstChild("EggHitRequest") or (ReplicatedStorage:FindFirstChild("Remote") and ReplicatedStorage.Remote:FindFirstChild("EggHitRequest"))
-            if req then pcall(function() req:FireServer(eggPart) end) end
+            task.wait(0.2)
+        end
 
-            task.wait(GetSafeHitCooldown())
+        if not IndexSettings.Enabled then
+            StopFarmBreakActions()
+            return
         end
 
         if not eggBroken then
@@ -8588,6 +8873,7 @@ do
                 end)
             else
                 IndexSettings.NeedsInitialSafezoneTP = false
+                StopFarmBreakActions()
                 UpdateIndexStatus("Auto Index Dinonaktifkan")
                 notify("Auto Index", "Auto Index Dinonaktifkan")
             end
@@ -8999,6 +9285,10 @@ do
             local isProtected = false
             if protectMutations and isMut then isProtected = true end
             if protectVariants and isVar then isProtected = true end
+            local petName = tostring(pet:GetAttribute("AnimalName") or pet.Name)
+            if fuseProtectAutoSell and (petName == "Lindworm" or petName == "THUNDERBIRD" or petName == "CrystalRaptor") then
+                isProtected = true
+            end
 
             -- Cek Filter Rarity (Dropdown Multi-Select / All)
             local isRarityMatch = (sellRarities["All"] == true) or (sellRarities[rarity] == true)
@@ -9290,23 +9580,25 @@ do
                             local isMut = p:GetAttribute("Mutation") ~= nil
                             if not (mergeProtectMutations and isMut) then
                                 local name = tostring(p:GetAttribute("AnimalName") or p.Name)
+                                local isFusePet = fuseProtectAutoSell and (name == "Lindworm" or name == "THUNDERBIRD" or name == "CrystalRaptor")
+                                if not isFusePet then
+                                    -- Cek apakah spesies pet ini diizinkan untuk di-merge
+                                    local isPetAllowed = (mergeSelectedPets["All"] == true) or (mergeSelectedPets[name] == true)
+                                    if isPetAllowed then
+                                        local weight = tonumber(p:GetAttribute("WeightKg")) or 0
 
-                                -- Cek apakah spesies pet ini diizinkan untuk di-merge
-                                local isPetAllowed = (mergeSelectedPets["All"] == true) or (mergeSelectedPets[name] == true)
-                                if isPetAllowed then
-                                    local weight = tonumber(p:GetAttribute("WeightKg")) or 0
-
-                                    -- Cek batasan berat jika diisi pengguna
-                                    local passesWeight = true
-                                    if mergeMaxWeightLimit > 0 and weight > mergeMaxWeightLimit then
-                                        passesWeight = false
-                                    end
-
-                                    if passesWeight then
-                                        if not speciesGroups[name] then
-                                            speciesGroups[name] = {}
+                                        -- Cek batasan berat jika diisi pengguna
+                                        local passesWeight = true
+                                        if mergeMaxWeightLimit > 0 and weight > mergeMaxWeightLimit then
+                                            passesWeight = false
                                         end
-                                        table.insert(speciesGroups[name], p)
+
+                                        if passesWeight then
+                                            if not speciesGroups[name] then
+                                                speciesGroups[name] = {}
+                                            end
+                                            table.insert(speciesGroups[name], p)
+                                        end
                                     end
                                 end
                             end
@@ -9348,6 +9640,340 @@ do
             end
         end
     end)
+
+    -- ==============================================================================
+    -- [7] AUTO FUSE MACHINE ENGINE (CELESTIAL EGG)
+    -- ==============================================================================
+    do
+        local PetFuseSec = PetsTab:Section({
+            Title = "Fuse Machine (Celestial Egg)",
+            Opened = true
+        })
+
+        local FuseStatusPara = PetFuseSec:Paragraph({
+            Title = "Status Fuse Machine",
+            Desc = "Auto Fuse : Nonaktif\nSlot Lindworm : Belum Disetor\nSlot THUNDERBIRD : Belum Disetor\nSlot CrystalRaptor : Belum Disetor\nSmart Farming : Idle"
+        })
+
+        autoFuseEnabled = false
+        local fuseBackpackOnly = true
+        local fuseProtectMutations = true
+        local fuseProtectVariants = true
+        local fuseCheckDelay = 1.0
+        local fuseSlotsState = {}
+        local fuseRequirements = {"Lindworm", "THUNDERBIRD", "CrystalRaptor"}
+        local fuseSavedFarmZone = nil
+        local fuseSavedFarmEnabled = nil
+        local fuseIsFarmingForPet = nil
+
+        local function GetFuseRemote()
+            local remote = ReplicatedStorage:FindFirstChild("FuseMachineRequest")
+            if not remote then
+                local sharedRemotes = ReplicatedStorage:FindFirstChild("Remote")
+                if sharedRemotes then
+                    remote = sharedRemotes:FindFirstChild("FuseMachineRequest")
+                end
+            end
+            return remote
+        end
+
+        -- Setup listener untuk event dari server
+        pcall(function()
+            local remote = GetFuseRemote() or ReplicatedStorage:WaitForChild("FuseMachineRequest", 5)
+            if remote and remote:IsA("RemoteEvent") then
+                remote.OnClientEvent:Connect(function(action, arg1, arg2, arg3)
+                    if action == "State" then
+                        fuseSlotsState = {}
+                        if typeof(arg1) == "table" then
+                            for k, v in pairs(arg1) do
+                                if typeof(k) == "string" and typeof(v) == "table" then
+                                    fuseSlotsState[k] = v
+                                end
+                            end
+                        end
+                    elseif action == "Fused" then
+                        fuseSlotsState = {}
+                        printLog("Fuse", "🎉 Berhasil Fuse Celestial Egg!")
+                        notify("Fuse Machine", "🎉 Berhasil Fuse Celestial Egg!")
+                    end
+                end)
+                remote:FireServer("Sync")
+            end
+        end)
+
+        local function GetFuseCandidates(reqName)
+            local candidates = {}
+            local bp = player:FindFirstChild("Backpack")
+            local char = player.Character
+            local containers = { bp, char }
+            for _, cont in ipairs(containers) do
+                if cont then
+                    for _, item in ipairs(cont:GetChildren()) do
+                        if item:IsA("Tool") and (CollectionService:HasTag(item, "AnimalTool") or item:GetAttribute("AnimalName") ~= nil) then
+                            local aName = item:GetAttribute("AnimalName") or item.Name
+                            if aName == reqName then
+                                local isMut = item:GetAttribute("Mutation") ~= nil
+                                local isVar = item:GetAttribute("Variant") ~= nil
+                                if not (fuseProtectMutations and isMut) and not (fuseProtectVariants and isVar) then
+                                    table.insert(candidates, item)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            if not fuseBackpackOnly and GetPlayerOwnBase then
+                local myBase = GetPlayerOwnBase()
+                local placed = myBase and myBase:FindFirstChild("PlacedAnimals")
+                if placed then
+                    for _, item in ipairs(placed:GetChildren()) do
+                        local aName = item:GetAttribute("AnimalName") or item.Name
+                        if aName == reqName then
+                            local isMut = item:GetAttribute("Mutation") ~= nil
+                            local isVar = item:GetAttribute("Variant") ~= nil
+                            if not (fuseProtectMutations and isMut) and not (fuseProtectVariants and isVar) then
+                                table.insert(candidates, item)
+                            end
+                        end
+                    end
+                end
+            end
+
+            -- Urutkan berat teringan lebih dulu (agar pet berharga/besar tidak hangus sia-sia)
+            table.sort(candidates, function(a, b)
+                local wA = tonumber(a:GetAttribute("WeightKg")) or 0
+                local wB = tonumber(b:GetAttribute("WeightKg")) or 0
+                return wA < wB
+            end)
+            return candidates
+        end
+
+        local function GetMissingRequirements()
+            local missing = {}
+            for _, req in ipairs(fuseRequirements) do
+                if fuseSlotsState[req] == nil then
+                    table.insert(missing, req)
+                end
+            end
+            return missing
+        end
+
+        -- Export fungsi cek missing untuk sniper global
+        IsFusePetMissing = function(petName)
+            if not petName then return false end
+            for _, req in ipairs(fuseRequirements) do
+                if req:lower() == petName:lower() then
+                    if fuseSlotsState[req] == nil then
+                        local cands = GetFuseCandidates(req)
+                        if #cands == 0 then
+                            return true
+                        end
+                    end
+                end
+            end
+            return false
+        end
+
+        local function GetFusePetHomeZone(petName)
+            local z = nil
+            pcall(function()
+                local EggRewards = require(ReplicatedStorage.Shared.EggRewards)
+                z = EggRewards.HomeZoneOf(petName)
+            end)
+            if not z then
+                pcall(function()
+                    local cfg = require(ReplicatedStorage.Shared.ZoneAnimalsConfig)
+                    if cfg and cfg.Zones then
+                        for zIdx, list in ipairs(cfg.Zones) do
+                            for _, entry in ipairs(list) do
+                                if entry.Name == petName then
+                                    z = zIdx
+                                    return
+                                end
+                            end
+                        end
+                    end
+                end)
+            end
+            if not z then
+                local fallbackMap = {
+                    ["Lindworm"] = 8,
+                    ["THUNDERBIRD"] = 10,
+                    ["CrystalRaptor"] = 10,
+                }
+                z = fallbackMap[petName] or 10
+            end
+            return z
+        end
+
+        -- [KONTROL UI]
+        PetFuseSec:Toggle({
+            Title = "Enable Auto Fuse Machine",
+            Value = false,
+            Callback = function(v)
+                autoFuseEnabled = getToggleVal(v)
+                printLog("Pets", "Auto Fuse Machine: " .. tostring(autoFuseEnabled))
+                if autoFuseEnabled then
+                    local remote = GetFuseRemote()
+                    if remote then pcall(function() remote:FireServer("Sync") end) end
+                else
+                    if fuseSavedFarmZone then
+                        FarmSettings.TargetZone = fuseSavedFarmZone
+                        FarmSettings.Enabled = fuseSavedFarmEnabled or false
+                        FarmSettings.NeedsInfiltration = true
+                        fuseSavedFarmZone = nil
+                        fuseSavedFarmEnabled = nil
+                        fuseIsFarmingForPet = nil
+                    end
+                end
+            end
+        })
+
+        PetFuseSec:Toggle({
+            Title = "Auto Farm Missing Pets",
+            Value = false,
+            Callback = function(v)
+                autoFuseFarmMissing = getToggleVal(v)
+                printLog("Pets", "Auto Farm Missing Pets: " .. tostring(autoFuseFarmMissing))
+                if not autoFuseFarmMissing and fuseSavedFarmZone then
+                    FarmSettings.TargetZone = fuseSavedFarmZone
+                    FarmSettings.Enabled = fuseSavedFarmEnabled or false
+                    FarmSettings.NeedsInfiltration = true
+                    fuseSavedFarmZone = nil
+                    fuseSavedFarmEnabled = nil
+                    fuseIsFarmingForPet = nil
+                end
+            end
+        })
+
+        -- [LOOP OTOMATIS FUSE MACHINE]
+        task.spawn(function()
+            local lastSyncTick = 0
+            while isCurrentInstance() do
+                task.wait(fuseCheckDelay)
+                if autoFuseEnabled then
+                    pcall(function()
+                        local remote = GetFuseRemote()
+                        if not remote then return end
+
+                        -- Sync periodik setiap 15 detik
+                        if (tick() - lastSyncTick) > 15 then
+                            lastSyncTick = tick()
+                            remote:FireServer("Sync")
+                        end
+
+                        local missing = GetMissingRequirements()
+
+                        -- Update status UI live
+                        local slotDesc = {}
+                        for _, req in ipairs(fuseRequirements) do
+                            if fuseSlotsState[req] ~= nil then
+                                table.insert(slotDesc, string.format("Slot %s : [1/1 Disetor]", req))
+                            else
+                                local cands = GetFuseCandidates(req)
+                                if #cands > 0 then
+                                    table.insert(slotDesc, string.format("Slot %s : [0/1 - Siap Disetor (%d di tas)]", req, #cands))
+                                else
+                                    local hZone = GetFusePetHomeZone(req)
+                                    table.insert(slotDesc, string.format("Slot %s : [0/1 - Hilang (Zone %s)]", req, tostring(hZone)))
+                                end
+                            end
+                        end
+
+                        local smartFarmDesc = "Idle"
+                        if autoFuseFarmMissing and #missing > 0 then
+                            if fuseIsFarmingForPet then
+                                smartFarmDesc = string.format("Mencari %s di %s", fuseIsFarmingForPet, FarmSettings.TargetZone or "?")
+                            else
+                                smartFarmDesc = "Mempersiapkan rute farming..."
+                            end
+                        elseif #missing == 0 then
+                            smartFarmDesc = "Semua Syarat Lengkap! Siap Fuse."
+                        end
+
+                        pcall(function()
+                            FuseStatusPara:SetDesc(string.format("Auto Fuse : %s\n%s\n%s\n%s\nSmart Farming : %s",
+                                autoFuseEnabled and "Aktif" or "Nonaktif",
+                                slotDesc[1] or "",
+                                slotDesc[2] or "",
+                                slotDesc[3] or "",
+                                smartFarmDesc
+                            ))
+                        end)
+
+                        -- 1. Coba deposit pet yang sudah ada di tas / plot
+                        local depositedAny = false
+                        for _, req in ipairs(missing) do
+                            local cands = GetFuseCandidates(req)
+                            if #cands > 0 then
+                                remote:FireServer("Deposit", req, cands[1])
+                                depositedAny = true
+                                task.wait(0.35)
+                                break
+                            end
+                        end
+
+                        -- Re-check missing setelah deposit
+                        missing = GetMissingRequirements()
+
+                        -- 2. Jika 3/3 sudah disetor -> Langsung eksekusi Fuse!
+                        if #missing == 0 then
+                            -- Pulihkan zona farm semula jika sebelumnya dialihkan oleh Smart Farming
+                            if fuseSavedFarmZone then
+                                FarmSettings.TargetZone = fuseSavedFarmZone
+                                FarmSettings.Enabled = fuseSavedFarmEnabled or false
+                                FarmSettings.NeedsInfiltration = true
+                                fuseSavedFarmZone = nil
+                                fuseSavedFarmEnabled = nil
+                                fuseIsFarmingForPet = nil
+                            end
+
+                            remote:FireServer("Fuse")
+                            task.wait(2.0)
+                            return
+                        end
+
+                        -- 3. SMART AUTO FARM MISSING PETS (Jika diaktifkan dan ada pet yang belum ada di tas)
+                        if autoFuseFarmMissing and not depositedAny then
+                            local targetReq = nil
+                            for _, req in ipairs(missing) do
+                                local cands = GetFuseCandidates(req)
+                                if #cands == 0 then
+                                    targetReq = req
+                                    break
+                                end
+                            end
+
+                            if targetReq then
+                                local reqZoneNum = GetFusePetHomeZone(targetReq)
+                                local reqZoneStr = "Zone" .. tostring(reqZoneNum)
+
+                                -- Simpan pengaturan farm asli pengguna jika belum tersimpan
+                                if not fuseSavedFarmZone then
+                                    fuseSavedFarmZone = FarmSettings.TargetZone
+                                    fuseSavedFarmEnabled = FarmSettings.Enabled
+                                end
+
+                                fuseIsFarmingForPet = targetReq
+
+                                -- Alihkan target zona farm ke zona rumah pet
+                                if FarmSettings.TargetZone ~= reqZoneStr then
+                                    FarmSettings.TargetZone = reqZoneStr
+                                    FarmSettings.NeedsInfiltration = true
+                                end
+
+                                -- Aktifkan Auto Farm jika sedang mati
+                                if not FarmSettings.Enabled then
+                                    FarmSettings.Enabled = true
+                                end
+                            end
+                        end
+                    end)
+                end
+            end
+        end)
+    end
 end
 
 
@@ -9781,6 +10407,10 @@ do
             local isTActive = (tEndsAt and tonumber(tEndsAt) and tonumber(tEndsAt) > now)
             local tStatus = TitanicSettings.Status or "Idle"
 
+            local farmMinTxt = (FarmSettings and FarmSettings.MinPetValueText and FarmSettings.MinPetValueText ~= "") 
+                and FarmSettings.MinPetValueText 
+                or (FormatNumber and FormatNumber(FarmSettings and FarmSettings.MinPetValue or 1000000000) or "1B")
+
             local titanicText = ""
             if isTActive then
                 local sisa = math.max(0, math.floor(tonumber(tEndsAt) - now))
@@ -9788,12 +10418,13 @@ do
                 local isAllowed = zNum and TitanicSettings.AllowedZones[zNum] == true
                 local allowTag = isAllowed and " [Diizinkan]" or " [Diabaikan]"
 
-                titanicText = string.format("Status Event : Sedang Berlangsung\nTelur Aktif : %s (Zone %s)%s\nSisa Waktu : %s\nFilter Zona : %s\nPet Diamankan : %d\nStatus Bot : %s",
+                titanicText = string.format("Status Event : Sedang Berlangsung\nTelur Aktif : %s (Zone %s)%s\nSisa Waktu : %s\nFilter Zona : %s\nTarget Nilai : >= %s (Sinkron Egg Farm)\nPet Diamankan : %d\nStatus Bot : %s",
                     tostring(tEggName),
                     tostring(tZoneIdx or "-"),
                     allowTag,
                     FormatDuration(sisa),
                     GetAllowedZonesSummary(),
+                    farmMinTxt,
                     TitanicSettings.SecuredCount or 0,
                     tostring(tStatus)
                 )
@@ -9801,9 +10432,10 @@ do
                 local nextSec = (tNextAt and tonumber(tNextAt) and tonumber(tNextAt) > now) and math.floor(tonumber(tNextAt) - now) or 0
                 local nextStr = (nextSec > 0) and FormatDuration(nextSec) or "Menunggu Server..."
 
-                titanicText = string.format("Status Event : Menunggu Spawn\nCountdown : %s\nFilter Zona : %s\nPet Diamankan : %d\nStatus Bot : %s",
+                titanicText = string.format("Status Event : Menunggu Spawn\nCountdown : %s\nFilter Zona : %s\nTarget Nilai : >= %s (Sinkron Egg Farm)\nPet Diamankan : %d\nStatus Bot : %s",
                     nextStr,
                     GetAllowedZonesSummary(),
+                    farmMinTxt,
                     TitanicSettings.SecuredCount or 0,
                     tostring(tStatus)
                 )
@@ -9903,34 +10535,10 @@ do
             else
                 isHandlingTitanicEgg = false
                 hasRespawnedForTitanic = false
+                StopFarmBreakActions()
                 UpdateTitanicStatus("Auto Titanic Dimatikan")
                 notify("Titanic Event", "Auto Titanic Egg DIMATIKAN")
             end
-        end
-    })
-
-    EventControlSec:Input({
-        Title = "Minimum Value to Steal",
-        Value = TitanicSettings.MinIncomeText or "",
-        Placeholder = "Kosong = Ambil Semua (Contoh: 100M, 100jt, 1B, 500M/s)",
-        Callback = function(val)
-            local cleanStr = tostring(val or ""):gsub("^%s*(.-)%s*$", "%1")
-            TitanicSettings.MinIncomeText = cleanStr
-            local parsed = ParseUserInputValue(cleanStr)
-            TitanicSettings.MinIncome = parsed or 0
-            if TitanicSettings.MinIncome > 0 then
-                local formatted = FormatNumber and FormatNumber(TitanicSettings.MinIncome) or tostring(TitanicSettings.MinIncome)
-                notify("Filter Income Titanic", string.format("Target AKTIF: Pet >= %s (Min: %s)", cleanStr, formatted))
-                if printLog then
-                    printLog("Titanic", string.format("Min Income diatur ke: %s (Nilai numerik: %s)", formatted, tostring(TitanicSettings.MinIncome)))
-                end
-            else
-                notify("Filter Income Titanic", "Mode: Ambil SEMUA pet Titanic tanpa filter!")
-                if printLog then
-                    printLog("Titanic", "Min Income: 0 (Ambil Semua Pet)")
-                end
-            end
-            UpdateEventStatusUI()
         end
     })
 
@@ -10221,10 +10829,10 @@ do
             UpdateTitanicStatus(string.format("Di dalam zona: Langsung jalan kaki ke Titanic Egg Zone %d...", zoneNum))
         end
 
-        -- 3. Hitung posisi berdiri di depan telur menempel di tanah (Anti-Mengambang & Flat Alignment)
+        -- 3. Hitung posisi berdiri di depan telur menempel di tanah (jarak surface pas untuk Native AutoSwing)
         local eggPos = eggPart.Position
         local eggSize = (eggPart:IsA("BasePart") and eggPart.Size) or Vector3.new(10, 15, 10)
-        local distOffset = math.clamp(math.max(eggSize.X, eggSize.Z) * 0.75 + 2.5, 5.0, 10.0)
+        local distOffset = math.clamp(math.max(eggSize.X, eggSize.Z) * 0.5 + 2.2, 5.0, 8.5)
         local flatEgg = Vector3.new(eggPos.X, 0, eggPos.Z)
         local flatChar = Vector3.new(hrp.Position.X, 0, hrp.Position.Z)
         local dirOffset = (flatChar - flatEgg)
@@ -10248,6 +10856,7 @@ do
                         or not eggPart 
                         or not eggPart.Parent 
                         or eggPart:GetAttribute("Broken") == true
+                        or not TitanicSettings.Enabled
                 end
             })
         else
@@ -10259,10 +10868,15 @@ do
             local walkStart = tick()
             while (tick() - walkStart) < 15.0 and isCurrentInstance() do
                 if (hrp.Position - groundStandPos).Magnitude <= 4.0 then break end
-                if not eggPart.Parent or eggPart:GetAttribute("Broken") == true then break end
+                if not eggPart.Parent or eggPart:GetAttribute("Broken") == true or not TitanicSettings.Enabled then break end
                 if hum then hum:MoveTo(groundStandPos) end
                 task.wait(0.1)
             end
+        end
+
+        if not TitanicSettings.Enabled then
+            StopFarmBreakActions()
+            return
         end
 
         -- Tiba di zona target: posisikan menempel di tanah menghadap telur
@@ -10273,7 +10887,7 @@ do
 
         task.wait(0.2)
 
-        -- 4. MEMUKUL TELUR SAMA PERSIS SISTEM AUTO FARM (STABIL DI TANAH, NO BOUNCING / NO TP SPAM)
+        -- 4. MEMUKUL TELUR VIA NATIVE AUTO SWING & FAST SWING (0% SPAM REMOTE)
         local eggTypeName = tostring(eggPart:GetAttribute("EggType") or eggModel.Name)
         local lastHp = eggPart:GetAttribute("Health") or math.huge
         local lastDamageTime = tick()
@@ -10290,6 +10904,8 @@ do
         end
 
         local activeTool = EquipPickaxe and EquipPickaxe()
+        EnforceFastSwing(true)
+        EnsureInGameAutoSwing(true)
 
         while TitanicSettings.Enabled and isHandlingTitanicEgg and isCurrentInstance() do
             local isBrokenAttr = (eggPart:GetAttribute("Broken") == true)
@@ -10341,21 +10957,23 @@ do
                 hrp.AssemblyLinearVelocity = Vector3.zero
             end
 
-            -- Ayunan pickaxe internal & Remote Hit resmi
-            if not activeTool or activeTool.Parent ~= char then
+            -- Jaga tool ter-equip & Native AutoSwing aktif (100% pasif)
+            local curChar = player.Character
+            if curChar and not curChar:FindFirstChild("Pickaxe") and not curChar:FindFirstChildOfClass("Tool") then
                 activeTool = EquipPickaxe and EquipPickaxe()
             end
-            if activeTool then
-                pcall(function() activeTool:Activate() end)
+            if not IsInGameAutoSwingActive() then
+                EnsureInGameAutoSwing(true)
             end
 
-            local req = EggHitRequest or ReplicatedStorage:FindFirstChild("EggHitRequest") or (ReplicatedStorage:FindFirstChild("Remote") and ReplicatedStorage.Remote:FindFirstChild("EggHitRequest"))
-            if req then
-                pcall(function() req:FireServer(eggPart) end)
-            end
-
-            task.wait(GetSafeHitCooldown())
+            task.wait(0.2)
         end
+
+        if not TitanicSettings.Enabled then
+            StopFarmBreakActions()
+            return
+        end
+        EnsureInGameAutoSwing(false)
 
         if not eggActuallyBroken then
             UpdateTitanicStatus("Titanic Egg macet / despawn. Respawn ke Safezone...")
@@ -10399,7 +11017,8 @@ do
         notify("Titanic Egg Broken!", "Telur Titanic pecah! Memantau drop pet...")
 
         local petSecured = false
-        local targetMin = tonumber(TitanicSettings.MinIncome) or 0
+        local targetMin = tonumber(FarmSettings.MinPetValue) or 1000000000
+        local targetMinText = FarmSettings.MinPetValueText or (FormatNumber and FormatNumber(targetMin)) or "1B"
         local waitPetStart = tick()
         local maxWaitPet = 7.5
         local flatEggPos = Vector3.new(eggPos.X, 0, eggPos.Z)
@@ -10423,18 +11042,13 @@ do
                                 local inc, raw = ReadPetIncomeFromModel(m)
                                 local passes = false
 
-                                if targetMin <= 0 then
-                                    -- KOSONG: Ambil SEMUA pet dari telur Titanic tanpa syarat nilai!
+                                -- SINKRONISASI RESMI EGG FARM: Hanya ambil jika income >= FarmSettings.MinPetValue
+                                if inc >= targetMin then
                                     passes = true
-                                else
-                                    -- DIISI: Hanya ambil jika income >= targetMin
-                                    if inc >= targetMin then
-                                        passes = true
-                                    elseif inc > 0 then
-                                        -- Nilai sudah pasti terbaca dan di bawah target -> Langsung abaikan (blacklist)
-                                        FarmSettings.IgnoredEggs[m] = true
-                                        hasUnmatchedPet = true
-                                    end
+                                elseif inc > 0 then
+                                    -- Nilai terbaca dan di bawah target Min Pet Value Egg Farm -> Abaikan (blacklist)
+                                    FarmSettings.IgnoredEggs[m] = true
+                                    hasUnmatchedPet = true
                                 end
 
                                 if passes then
@@ -10460,7 +11074,7 @@ do
 
                 -- JIKA SESUAI TARGET: TUNGGU SAMPAI BISA DIAMBIL (JANGAN LANGSUNG MENYERAH / BREAK!)
                 if bestCandidate then
-                    local dispTxt = (targetMin <= 0 and "Semua Pet") or string.format(">= %s", tostring(TitanicSettings.MinIncomeText or targetMin))
+                    local dispTxt = string.format(">= %s", targetMinText)
                     UpdateTitanicStatus(string.format("👻 Mengamankan Pet Titanic (%s) [Target: %s]...", bestCandidate.RawText, dispTxt))
                     notify("Mengamankan Pet Titanic", string.format("[%s] %s (%s) - Target: %s", bestCandidate.Rarity, bestCandidate.AnimalName, bestCandidate.RawText, dispTxt))
 
@@ -10481,9 +11095,9 @@ do
                             UpdateTitanicStatus(string.format("Menunggu pet Titanic (%s) siap diambil...", bestCandidate.RawText))
                         end
                     end
-                elseif hasUnmatchedPet and targetMin > 0 and (tick() - waitPetStart) >= 1.5 then
+                elseif hasUnmatchedPet and (tick() - waitPetStart) >= 1.5 then
                     -- Pet yang keluar bernilai di bawah target yang di-set dan sudah diabaikan -> Selesai
-                    UpdateTitanicStatus(string.format("Pet Titanic di bawah target (%s), diabaikan.", tostring(TitanicSettings.MinIncomeText or targetMin)))
+                    UpdateTitanicStatus(string.format("Pet Titanic di bawah target Egg Farm (>= %s), diabaikan.", targetMinText))
                     break
                 end
             end
@@ -10492,11 +11106,7 @@ do
         end
 
         if not petSecured then
-            if targetMin > 0 then
-                UpdateTitanicStatus(string.format("Siklus Titanic selesai (tidak ada pet >= %s terdeteksi).", tostring(TitanicSettings.MinIncomeText or targetMin)))
-            else
-                UpdateTitanicStatus("Siklus Titanic Egg selesai (pet tidak terdeteksi / terambil orang lain).")
-            end
+            UpdateTitanicStatus(string.format("Siklus Titanic selesai (tidak ada pet >= %s terdeteksi).", targetMinText))
         end
 
         -- 6. RESPAWN KE SAFEZONE SEBELUM MASUK STATUS IDLE
@@ -10643,6 +11253,7 @@ do
             else
                 isHandlingHellEvent = false
                 hasRespawnedForHell = false
+                StopFarmBreakActions()
                 UpdateHellStatus("Auto Hell Dimatikan")
                 notify("Hell Event", "Auto Hell Event DIMATIKAN")
             end
@@ -11265,7 +11876,7 @@ do
                             UpdateHellStatus(string.format("Phase 2: Gathering Essence [%s/%s] | Menyerang telur %s...", 
                                 tostring(essenceVal), tostring(essenceGoal), egg.Name))
 
-                            -- 1. Posisi berdiri: jarak 2.0 studs dari telur pada level lantai
+                            -- 1. Posisi berdiri: jarak 2.8 studs dari telur (ideal untuk AutoSwing)
                             local offsetDir = (hrp.Position - eggPos)
                             local flatDir = Vector3.new(offsetDir.X, 0, offsetDir.Z)
                             if flatDir.Magnitude < 0.1 then
@@ -11273,18 +11884,18 @@ do
                             else
                                 flatDir = flatDir.Unit
                             end
-                            local standPos = eggPos + (flatDir * 2.0)
+                            local standPos = eggPos + (flatDir * 2.8)
                             standPos = Vector3.new(standPos.X, eggPos.Y, standPos.Z)
 
                             -- Berjalan kaki (Walk Humanoid) menuju telur (Tanpa Instant TP)
                             UpdateHellStatus(string.format("Phase 2: Berjalan menuju telur %s...", egg.Name))
                             if SafeWalkTo then
-                                SafeWalkTo(standPos, 2.8, {
+                                SafeWalkTo(standPos, 2.0, {
                                     lookAtTarget = true,
                                     hardBrake = true,
                                     maxTimeout = 40,
                                     checkCancel = function()
-                                        return not egg.Parent or egg:GetAttribute("Hatching") == true or egg:GetAttribute("Broken") == true
+                                        return not egg.Parent or egg:GetAttribute("Hatching") == true or egg:GetAttribute("Broken") == true or not HellSettings.Enabled
                                     end
                                 })
                             else
@@ -11296,10 +11907,15 @@ do
                                 local walkStart = tick()
                                 while (tick() - walkStart) < 3.0 and isCurrentInstance() do
                                     if (hrp.Position - standPos).Magnitude <= 3.0 then break end
-                                    if not egg.Parent or egg:GetAttribute("Hatching") == true or egg:GetAttribute("Broken") == true then break end
+                                    if not egg.Parent or egg:GetAttribute("Hatching") == true or egg:GetAttribute("Broken") == true or not HellSettings.Enabled then break end
                                     if hum then hum:MoveTo(standPos) end
                                     task.wait(0.1)
                                 end
+                            end
+
+                            if not HellSettings.Enabled then
+                                StopFarmBreakActions()
+                                return
                             end
 
                             -- Pastikan hadapan tetap mengarah lurus ke telur
@@ -11307,48 +11923,30 @@ do
                                 hrp.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(eggPos.X, hrp.Position.Y, eggPos.Z))
                             end)
 
-                            -- 2. Equip Pickaxe jika belum terpegang
+                            -- 2. Equip Pickaxe & Aktifkan Native AutoSwing
                             local activeTool = EquipPickaxe and EquipPickaxe()
+                            EnforceFastSwing(true)
+                            EnsureInGameAutoSwing(true)
 
-                            -- 3. Hitung Damage & Remote Hit Request
-                            local req = EggHitRequest or ReplicatedStorage:FindFirstChild("EggHitRequest") or (ReplicatedStorage:FindFirstChild("Remote") and ReplicatedStorage.Remote:FindFirstChild("EggHitRequest"))
-                            local damage = 1
-                            pcall(function()
-                                local dmgAttr = egg:GetAttribute("FixedDamage")
-                                if type(dmgAttr) == "number" and dmgAttr > 0 then
-                                    damage = dmgAttr
-                                elseif PickaxeConfig and PickaxeConfig.GetDamage then
-                                    local tier = player:GetAttribute("PickaxeTier") or 1
-                                    damage = PickaxeConfig.GetDamage(tier) or 1
-                                end
-                            end)
-
-                            -- 4. PUKUL TELUR SAMPAI SERVER MERESPON (Hatching / Broken) atau batas maksimal 0.45s
+                            -- 3. PUKUL TELUR VIA NATIVE AUTO SWING (0% SPAM REMOTE)
                             local hitStart = tick()
-                            while (tick() - hitStart) < 0.45 do
-                                if not egg.Parent or egg:GetAttribute("Hatching") == true or egg:GetAttribute("Broken") == true then
+                            while (tick() - hitStart) < 1.5 do
+                                if not egg.Parent or egg:GetAttribute("Hatching") == true or egg:GetAttribute("Broken") == true or not HellSettings.Enabled then
                                     break
                                 end
 
-                                -- Pastikan tool terpegang & diayunkan
-                                if activeTool and activeTool.Parent == char then
-                                    pcall(function() activeTool:Activate() end)
-                                else
+                                if not activeTool or activeTool.Parent ~= char then
                                     activeTool = EquipPickaxe and EquipPickaxe()
-                                    if activeTool then pcall(function() activeTool:Activate() end) end
+                                end
+                                if not IsInGameAutoSwingActive() then
+                                    EnsureInGameAutoSwing(true)
                                 end
 
-                                -- Tembak remote hit
-                                if req then
-                                    pcall(function() req:FireServer(egg, damage) end)
-                                    pcall(function() req:FireServer(egg) end)
-                                end
-
-                                task.wait(0.1)
+                                task.wait(0.15)
                             end
 
-                            -- 5. JEDA SEBELUM PINDAH KE TELUR BERIKUTNYA
-                            task.wait(0.15)
+                            EnsureInGameAutoSwing(false)
+                            task.wait(0.1)
                         else
                             UpdateHellStatus(string.format("Phase 2: Gathering Essence [%s/%s] | Menunggu telur spawn...", 
                                 tostring(essenceVal), tostring(essenceGoal)))
